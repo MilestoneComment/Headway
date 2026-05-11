@@ -1,0 +1,16 @@
+HEADWAY - Batch Word Document Header Tool
+==========================================
+
+REQUIREMENT: Microsoft Word must be installed on this computer.
+
+Headway uses Microsoft Word in the background to process .docx files.
+It will not function without a licensed copy of Word installed.
+
+WHAT THIS APP DOES:
+  - Batch-applies a header from a master .docx to all documents in a folder
+  - Optionally adds a blank "This page left blank intentionally" page
+    to documents with an odd page count
+  - Creates a full backup of every file before making any changes
+  - Generates a log file for traceability
+
+Your original files are always backed up before any modifications are made.

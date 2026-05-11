@@ -1,0 +1,16 @@
+# PyInstaller build artifacts
+build/
+dist/
+
+# Installer output
+installer_output/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# VS Code
+.vscode/
+
+# Claude Code local settings
+.claude/
