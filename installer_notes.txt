@@ -14,3 +14,9 @@ WHAT THIS APP DOES:
   - Generates a log file for traceability
 
 Your original files are always backed up before any modifications are made.
+
+------------------------------------------
+Headway is free to use.
+If it saves you time, consider buying me a coffee!
+  https://ko-fi.com/jonaheaton
+------------------------------------------
