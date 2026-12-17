@@ -2,7 +2,7 @@
 ; Built with Inno Setup 6 - https://jrsoftware.org/isinfo.php
 
 #define MyAppName "Headway"
-#define MyAppVersion "1.0"
+#define MyAppVersion "1.1"
 #define MyAppPublisher "Headway"
 #define MyAppExeName "Headway.exe"
 

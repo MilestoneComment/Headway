@@ -14,3 +14,8 @@ __pycache__/
 
 # Claude Code local settings
 .claude/
+
+# Local test documents (real project specs, never commit)
+Test Spec/
+*NFC.pdf
+Backup_Before_Header_Update_*/
