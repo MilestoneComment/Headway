@@ -10,6 +10,10 @@ WHAT THIS APP DOES:
   - Batch-applies a header from a master .docx to all documents in a folder
   - Optionally adds a blank "This page left blank intentionally" page
     to documents with an odd page count
+  - NEW: Watermark "NOT FOR CONSTRUCTION" on every page and export all
+    specs as one combined PDF (e.g. "Division 26 Electrical Specifications
+    NFC.pdf"). This is a separate final step: your .docx files are not
+    changed and no backup or extra folders are created.
   - Creates a full backup of every file before making any changes
   - Generates a log file for traceability
 

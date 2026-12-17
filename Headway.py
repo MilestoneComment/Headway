@@ -1,5 +1,7 @@
 import os
+import re
 import shutil
+import subprocess
 import sys
 import traceback
 from datetime import datetime
@@ -18,6 +20,11 @@ except ImportError:
     win32 = None
     wc = None
 
+try:
+    from pypdf import PdfWriter
+except ImportError:
+    PdfWriter = None
+
 from PySide6.QtCore import QSettings
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import (
@@ -32,6 +39,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QPlainTextEdit,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -43,6 +51,51 @@ WD_DO_NOT_SAVE_CHANGES = 0
 WD_SAVE_CHANGES = -1
 WD_PAGE_BREAK = 7
 WD_ALIGN_PARAGRAPH_CENTER = 1
+
+# ---------------------------------------------------------------------------
+# Watermark settings
+# ---------------------------------------------------------------------------
+WATERMARK_TEXT = "NOT FOR CONSTRUCTION"
+
+# Pick the active look here. Compare them with watermark_test.py.
+WATERMARK_PRESETS = {
+    "Classic":   {"rgb": (192, 192, 192), "transparency": 0.50, "font": "Calibri"},
+    "Assertive": {"rgb": (166, 166, 166), "transparency": 0.40, "font": "Calibri"},
+    "RedAlert":  {"rgb": (192, 0, 0),     "transparency": 0.70, "font": "Calibri"},
+    "Red20":     {"rgb": (192, 0, 0),     "transparency": 0.80, "font": "Calibri"},  # 20% opacity red
+}
+WATERMARK_PRESET = "Assertive"
+WATERMARK_WIDTH_IN = 7.0
+WATERMARK_HEIGHT_IN = 1.2
+WATERMARK_ROTATION = 315
+
+# Word's own watermark naming, so Word's "Remove Watermark" button also works
+# and Headway can remove watermarks someone added by hand.
+WATERMARK_PREFIX = "PowerPlusWaterMarkObject"
+
+WD_EXPORT_FORMAT_PDF = 17
+
+# Combined PDF name. {number} and {name} are read from the FIRST document
+# (normally the division index), e.g. "Division 26 Electrical Specifications NFC.pdf"
+NFC_PDF_NAME_FORMAT = "Division {number} {name} Specifications NFC.pdf"
+
+# Standard MasterFormat names for the MEP divisions we issue.
+DIVISION_NAMES = {
+    "21": "Fire Suppression",
+    "22": "Plumbing",
+    "23": "HVAC",
+    "25": "Integrated Automation",
+    "26": "Electrical",
+    "27": "Communications",
+    "28": "Electronic Safety and Security",
+}
+
+MSO_TRUE = -1
+MSO_FALSE = 0
+MSO_TEXT_EFFECT1 = 0
+WD_WRAP_NONE = 3
+WD_RELATIVE_TO_PAGE = 1
+WD_SHAPE_CENTER = -999995
 
 
 def resource_path(relative_path):
@@ -139,7 +192,29 @@ QCheckBox::indicator {
     border: 1px solid #4b5563;
     background: #11151a;
 }
+QCheckBox:disabled {
+    color: #5f6873;
+}
+QCheckBox::indicator:disabled {
+    background: #171b21;
+    border: 1px solid #2a3038;
+}
 QCheckBox::indicator:checked {
+    background: #4f46e5;
+    border: 1px solid #7c74ff;
+}
+QRadioButton {
+    spacing: 8px;
+    color: #edf1f5;
+}
+QRadioButton::indicator {
+    width: 13px;
+    height: 13px;
+    border-radius: 7px;
+    border: 1px solid #4b5563;
+    background: #11151a;
+}
+QRadioButton::indicator:checked {
     background: #4f46e5;
     border: 1px solid #7c74ff;
 }
@@ -169,8 +244,8 @@ class WordHeaderBatchTool(QMainWindow):
         super().__init__()
         self.setWindowTitle("Headway")
         self.setWindowIcon(QIcon(resource_path("Headway.ico")))
-        self.resize(980, 820)
-        self.setMinimumSize(920, 820)
+        self.resize(980, 900)
+        self.setMinimumSize(920, 860)
 
         self.log_file_path = None
         self._build_ui()
@@ -193,7 +268,7 @@ class WordHeaderBatchTool(QMainWindow):
         title = QLabel("Headway")
         title.setObjectName("TitleLabel")
         subtitle = QLabel(
-            "Batch update Word headers from a master document and optionally add an intentional blank page when the page count is odd."
+            "Batch update Word headers from a master document, add or remove a NOT FOR CONSTRUCTION watermark, and optionally add an intentional blank page when the page count is odd."
         )
         subtitle.setObjectName("SubTitleLabel")
         subtitle.setWordWrap(True)
@@ -284,12 +359,23 @@ class WordHeaderBatchTool(QMainWindow):
         function_layout.addWidget(self.update_header_check)
         function_layout.addWidget(self.add_blank_page_check)
 
-        function_hint = QLabel(
-            "Use either option on its own, or run both together."
-        )
+        divider = QFrame()
+        divider.setFrameShape(QFrame.HLine)
+        divider.setStyleSheet("color: #2b313b; background: #2b313b; max-height: 1px;")
+        function_layout.addWidget(divider)
+
+        self.nfc_pdf_check = QCheckBox(f'Watermark "{WATERMARK_TEXT}" + export combined PDF')
+        self.nfc_pdf_check.toggled.connect(self.update_nfc_state)
+        function_layout.addWidget(self.nfc_pdf_check)
+
+        function_hint = QLabel("Use either option on its own, or run both together. Backups are made before any change.")
+        self.function_hint = function_hint
         function_hint.setObjectName("HintLabel")
         function_hint.setWordWrap(True)
+        # Reserve room for 3 wrapped lines so swapping hint text never clips.
+        function_hint.setMinimumHeight(function_hint.fontMetrics().lineSpacing() * 3 + 6)
         function_layout.addWidget(function_hint)
+        function_card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         left_col.addWidget(function_card)
 
         # Actions card
@@ -321,6 +407,7 @@ class WordHeaderBatchTool(QMainWindow):
         action_hint.setObjectName("HintLabel")
         action_hint.setWordWrap(True)
         action_layout.addWidget(action_hint)
+        action_card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         left_col.addWidget(action_card)
 
         # Settings card
@@ -351,6 +438,7 @@ class WordHeaderBatchTool(QMainWindow):
         default_folder_row.addWidget(self.change_default_button)
         settings_layout.addLayout(default_folder_row)
 
+        settings_card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         left_col.addWidget(settings_card)
 
         left_col.addStretch(1)
@@ -383,6 +471,18 @@ class WordHeaderBatchTool(QMainWindow):
     def _apply_defaults(self):
         self.update_header_check.setChecked(True)
         self.add_blank_page_check.setChecked(False)
+        self.nfc_pdf_check.setChecked(False)
+        self.update_nfc_state()
+
+    def update_nfc_state(self):
+        """Watermark PDF is a separate final step: lock out the other functions."""
+        nfc = self.nfc_pdf_check.isChecked()
+        if nfc:
+            self.update_header_check.setChecked(False)
+            self.add_blank_page_check.setChecked(False)
+        self.update_header_check.setEnabled(not nfc)
+        self.add_blank_page_check.setEnabled(not nfc)
+        self.function_hint.setText("Separate final step: run headers and blank pages first. Your .docx files are NOT changed. Output is one watermarked PDF in the target folder." if nfc else "Use either option on its own, or run both together. Backups are made before any change.")
         self.update_master_state()
 
     def set_status(self, text):
@@ -447,6 +547,11 @@ class WordHeaderBatchTool(QMainWindow):
         master_path = self.master_edit.text().strip()
         do_header = self.update_header_check.isChecked()
         do_blank = self.add_blank_page_check.isChecked()
+        do_nfc_pdf = self.nfc_pdf_check.isChecked()
+        if do_nfc_pdf:
+            # Separate function: never touch headers or blank pages here.
+            do_header = False
+            do_blank = False
 
         # QFileDialog returns paths with forward slashes. Convert to native
         # Windows separators before handing anything to Word COM.
@@ -457,26 +562,26 @@ class WordHeaderBatchTool(QMainWindow):
 
         if not folder:
             QMessageBox.critical(self, "Missing Folder", "Please select a target folder.")
-            return None, None, None, None
+            return None, None, None, None, None
 
         if not os.path.isdir(folder):
             QMessageBox.critical(self, "Invalid Folder", "The selected target folder does not exist.")
-            return None, None, None, None
+            return None, None, None, None, None
 
-        if not do_header and not do_blank:
+        if not do_header and not do_blank and not do_nfc_pdf:
             QMessageBox.critical(self, "No Function Selected", "Please select at least one function to run.")
-            return None, None, None, None
+            return None, None, None, None, None
 
         if do_header:
             if not master_path:
                 QMessageBox.critical(self, "Missing Master", "Please select a master document.")
-                return None, None, None, None
+                return None, None, None, None, None
             if not os.path.isfile(master_path):
                 QMessageBox.critical(self, "Invalid Master", "The selected master document does not exist.")
-                return None, None, None, None
+                return None, None, None, None, None
             if not master_path.lower().endswith(".docx"):
                 QMessageBox.critical(self, "Invalid Master", "The master document must be a .docx file.")
-                return None, None, None, None
+                return None, None, None, None, None
 
         if win32 is None or pythoncom is None:
             QMessageBox.critical(
@@ -484,9 +589,17 @@ class WordHeaderBatchTool(QMainWindow):
                 "Missing Dependency",
                 "pywin32 is not installed. Install it with: pip install pywin32"
             )
-            return None, None, None, None
+            return None, None, None, None, None
 
-        return folder, master_path, do_header, do_blank
+        if do_nfc_pdf and PdfWriter is None:
+            QMessageBox.critical(
+                self,
+                "Missing Dependency",
+                "pypdf is not installed. Install it with: pip install pypdf"
+            )
+            return None, None, None, None, None
+
+        return folder, master_path, do_header, do_blank, do_nfc_pdf
 
     def get_docx_files(self, folder):
         files = []
@@ -574,6 +687,146 @@ class WordHeaderBatchTool(QMainWindow):
 
         return section_count, headers_written
 
+    def parse_division(self, doc_text, file_name):
+        """Return (number, name) from the first document's text.
+
+        Looks for, in order:
+          1. "DIVISION 26 ELECTRICAL" (the index page title)
+          2. "SECTION 26 0519 ..."    (a regular spec section)
+          3. the filename, e.g. "26 0519 Title" or "00 DIVISION 26 ..."
+        The name comes from DIVISION_NAMES when the number is known,
+        otherwise from the title text found in the document.
+        """
+        number = None
+        found_name = None
+
+        match = re.search(r"DIVISION\s+(\d{2})\b[ \t\-\u2013\u2014:]*([A-Za-z][A-Za-z ,&/]*)?", doc_text, re.IGNORECASE)
+        if match and match.group(1) != "00":
+            number = match.group(1)
+            if match.group(2):
+                found_name = match.group(2).strip().title()
+
+        if number is None:
+            match = re.search(r"SECTION\s+(\d{2})\s?\d{2}\s?\d{2}", doc_text, re.IGNORECASE)
+            if match:
+                number = match.group(1)
+
+        if number is None:
+            stem = os.path.splitext(file_name)[0]
+            match = re.search(r"DIVISION\s*(\d{2})", stem, re.IGNORECASE) or \
+                re.match(r"\s*(\d{2})\s?\d{2}\s?\d{2}\b", stem)
+            if match and match.group(1) != "00":
+                number = match.group(1)
+
+        if number is None:
+            return None, None
+        return number, DIVISION_NAMES.get(number, found_name or "")
+
+    def detect_division_from_first_doc(self, word_app, first_file, temp_folder):
+        """Open a read-only temp copy of the first document and read its title."""
+        probe_folder = os.path.join(temp_folder, "_probe")
+        os.makedirs(probe_folder, exist_ok=True)
+        probe_path = self.copy_to_temp_for_edit(first_file, probe_folder)
+        doc = word_app.Documents.Open(
+            FileName=probe_path,
+            ConfirmConversions=False,
+            ReadOnly=True,
+            AddToRecentFiles=False,
+            Visible=False,
+            NoEncodingDialog=True,
+        )
+        try:
+            end = min(doc.Content.End, 4000)
+            doc_text = doc.Range(0, end).Text or ""
+        finally:
+            doc.Close(SaveChanges=WD_DO_NOT_SAVE_CHANGES)
+        return self.parse_division(doc_text, os.path.basename(first_file))
+
+    def build_nfc_pdf_name(self, number, name, folder):
+        if number:
+            file_name = NFC_PDF_NAME_FORMAT.format(number=number, name=name).replace("  ", " ")
+        else:
+            file_name = f"{os.path.basename(folder)} Specifications NFC.pdf"
+        # Strip characters Windows does not allow in filenames.
+        return re.sub(r'[<>:"/\\|?*]', "", file_name).strip()
+
+    def merge_pdfs(self, part_paths, output_path):
+        """Combine the per-spec PDFs (already in filename order) into one file."""
+        writer = PdfWriter()
+        for part in part_paths:
+            writer.append(part)
+        page_total = len(writer.pages)
+        with open(output_path, "wb") as f:
+            writer.write(f)
+        writer.close()
+        return page_total
+
+    def remove_watermark(self, doc):
+        """Delete every header shape whose name starts with WATERMARK_PREFIX.
+
+        HeaderFooter.Shapes returns header shapes for the whole document, so
+        the first pass usually catches everything. Loop backwards because we
+        delete while iterating.
+        """
+        removed = 0
+        for section_index in range(1, doc.Sections.Count + 1):
+            for header_kind in (1, 2, 3):
+                shapes = doc.Sections(section_index).Headers(header_kind).Shapes
+                for shape_index in range(shapes.Count, 0, -1):
+                    try:
+                        shape = shapes(shape_index)
+                        if str(shape.Name).startswith(WATERMARK_PREFIX):
+                            shape.Delete()
+                            removed += 1
+                    except Exception:
+                        pass
+        return removed
+
+    def add_watermark(self, doc):
+        """Stamp a diagonal watermark into each section's primary header.
+
+        Removes any existing watermark first so it never stacks. Skips
+        sections linked to the previous header (they already show it).
+        The shape floats behind text, so pagination does not change.
+        """
+        self.remove_watermark(doc)
+        preset = WATERMARK_PRESETS[WATERMARK_PRESET]
+        r, g, b = preset["rgb"]
+        added = 0
+
+        for section_index in range(1, doc.Sections.Count + 1):
+            header = doc.Sections(section_index).Headers(WD_HEADER_FOOTER_PRIMARY)
+            if section_index > 1 and header.LinkToPrevious:
+                continue
+
+            shape = header.Shapes.AddTextEffect(
+                MSO_TEXT_EFFECT1, WATERMARK_TEXT, preset["font"], 1,
+                MSO_TRUE, MSO_FALSE, 0, 0, header.Range,
+            )
+            shape.Name = f"{WATERMARK_PREFIX}_NFC_{section_index}"
+            shape.TextEffect.NormalizedHeight = MSO_FALSE
+            shape.Line.Visible = MSO_FALSE
+            shape.Fill.Visible = MSO_TRUE
+            shape.Fill.Solid()
+            shape.Fill.ForeColor.RGB = r + (g << 8) + (b << 16)
+            shape.Fill.Transparency = preset["transparency"]
+            shape.Rotation = WATERMARK_ROTATION
+
+            shape.LockAspectRatio = MSO_FALSE
+            shape.Width = WATERMARK_WIDTH_IN * 72
+            shape.Height = WATERMARK_HEIGHT_IN * 72
+            shape.LockAspectRatio = MSO_TRUE
+
+            shape.WrapFormat.AllowOverlap = MSO_TRUE
+            shape.WrapFormat.Type = WD_WRAP_NONE
+            shape.RelativeHorizontalPosition = WD_RELATIVE_TO_PAGE
+            shape.RelativeVerticalPosition = WD_RELATIVE_TO_PAGE
+            shape.Left = WD_SHAPE_CENTER
+            shape.Top = WD_SHAPE_CENTER
+            added += 1
+
+        return added
+
     def document_ends_with_intentional_blank_note(self, doc):
         try:
             content_text = doc.Content.Text.rstrip()
@@ -643,7 +896,7 @@ class WordHeaderBatchTool(QMainWindow):
         new_count = self.get_page_count(doc)
         return True, f"Blank page added. Page count changed from {page_count} to {new_count}."
 
-    def update_document(self, word_app, local_file_path, master_doc, do_header, do_blank):
+    def update_document(self, word_app, local_file_path, master_doc, do_header, do_blank, pdf_output_path=None):
         doc = None
         stage = "START"
 
@@ -661,14 +914,39 @@ class WordHeaderBatchTool(QMainWindow):
             section_count = doc.Sections.Count
             headers_written = 0
             blank_page_message = "Blank-page option not selected."
+            watermark_message = "No watermark."
 
             if do_header and master_doc is not None:
                 stage = "HEADER_COPY_PASTE"
                 section_count, headers_written = self.set_header_from_master(doc, master_doc)
 
+            # NFC PDF mode: watermark runs AFTER the header paste (which would
+            # wipe it) and BEFORE the blank-page check. It floats behind text,
+            # so it does not change the page count.
+            if pdf_output_path:
+                stage = "WATERMARK_ADD"
+                stamped = self.add_watermark(doc)
+                watermark_message = f"Watermark added to {stamped} section header(s)."
+
             if do_blank:
                 stage = "BLANK_PAGE"
                 _, blank_page_message = self.append_intentional_blank_page(doc)
+
+            if pdf_output_path:
+                # Export the temp copy to PDF and close WITHOUT saving. The
+                # source .docx is never copied back, so it stays original.
+                stage = "EXPORT_PDF"
+                doc.ExportAsFixedFormat(
+                    OutputFileName=pdf_output_path,
+                    ExportFormat=WD_EXPORT_FORMAT_PDF,
+                )
+                stage = "CLOSE"
+                doc.Close(SaveChanges=WD_DO_NOT_SAVE_CHANGES)
+                doc = None
+                return True, (
+                    f"Exported to PDF. Sections: {section_count}, "
+                    f"primary headers written: {headers_written}. {watermark_message} {blank_page_message}"
+                )
 
             stage = "SAVE"
             doc.Save()
@@ -679,7 +957,7 @@ class WordHeaderBatchTool(QMainWindow):
 
             return True, (
                 f"Updated successfully. Sections: {section_count}, "
-                f"primary headers written: {headers_written}. {blank_page_message}"
+                f"primary headers written: {headers_written}. {watermark_message} {blank_page_message}"
             )
 
         except Exception as exc:
@@ -739,7 +1017,7 @@ class WordHeaderBatchTool(QMainWindow):
         )
 
     def run_batch(self):
-        folder, master_path, do_header, do_blank = self.validate_inputs()
+        folder, master_path, do_header, do_blank, do_nfc_pdf = self.validate_inputs()
         if not folder:
             return
 
@@ -754,11 +1032,19 @@ class WordHeaderBatchTool(QMainWindow):
             QMessageBox.information(self, "No Files Found", "No .docx files were found to process in the selected folder.")
             return
 
+        if do_nfc_pdf:
+            plan_text = (
+                "NFC PDF mode: your .docx files will NOT be changed. Each file is processed "
+                "on a temp copy, watermarked, exported, and combined into one PDF."
+            )
+        else:
+            plan_text = "The tool will create backup copies and then process each file using the selected functions."
+
         confirm = QMessageBox.question(
             self,
             "Confirm Batch Update",
             f"Found {len(files)} .docx file(s) to process.\n\n"
-            f"The tool will create backup copies and then process each file using the selected functions.\n\n"
+            f"{plan_text}\n\n"
             f"Do you want to continue?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
@@ -771,9 +1057,22 @@ class WordHeaderBatchTool(QMainWindow):
 
         success_count = 0
         fail_count = 0
-        backup_folder = self.create_backup_folder(folder)
+        pdf_parts = []
+        combined_ok = False
         temp_work_folder = self.create_temp_work_folder()
-        self.log_file_path = os.path.join(backup_folder, "log.txt")
+        combined_pdf_path = None  # NFC mode: named after Word reads the first document
+        if do_nfc_pdf:
+            # Leave nothing behind but the final PDF in the target folder.
+            # The log and all working files live in the temp folder, which
+            # is deleted when the run finishes.
+            backup_folder = None
+            output_folder = folder
+            log_folder = temp_work_folder
+        else:
+            backup_folder = self.create_backup_folder(folder)
+            output_folder = backup_folder
+            log_folder = backup_folder
+        self.log_file_path = os.path.join(log_folder, "log.txt")
 
         with open(self.log_file_path, "w", encoding="utf-8") as f:
             f.write("Headway Log\n")
@@ -781,10 +1080,15 @@ class WordHeaderBatchTool(QMainWindow):
 
         self.log(f"Selected folder: {folder}")
         self.log(f"Master document: {master_path if do_header else '(not used)'}")
-        self.log(f"Backup folder created: {backup_folder}")
+        if do_nfc_pdf:
+            self.log("NFC PDF mode: source .docx files will NOT be modified or backed up.")
+            self.log(f"Combined PDF will be saved in: {output_folder}")
+        else:
+            self.log(f"Backup folder created: {backup_folder}")
         self.log(f"Temporary local work folder: {temp_work_folder}")
         self.log(f"Log file: {self.log_file_path}")
         self.log(f"Update Header from Master selected: {do_header}")
+        self.log(f"Watermark + combined PDF selected: {do_nfc_pdf} ({WATERMARK_TEXT}, preset {WATERMARK_PRESET})")
         self.log(f"Add blank page if odd selected: {do_blank}")
         self.log(f"Files found: {len(files)}")
         self.log("-" * 70)
@@ -817,20 +1121,40 @@ class WordHeaderBatchTool(QMainWindow):
                              "and that you have read access to the file.")
                     raise
 
+            if do_nfc_pdf:
+                self.log(f"Reading division from first document: {os.path.basename(files[0])}")
+                try:
+                    div_number, div_name = self.detect_division_from_first_doc(
+                        word_app, files[0], temp_work_folder
+                    )
+                except Exception as exc:
+                    div_number, div_name = None, None
+                    self.log(f"  WARNING: could not read first document: {self.format_exception(exc)}")
+                if div_number:
+                    self.log(f"  Detected: Division {div_number} {div_name}")
+                else:
+                    self.log("  WARNING: no division found. Using the folder name instead.")
+                combined_pdf_path = os.path.join(
+                    output_folder, self.build_nfc_pdf_name(div_number, div_name, folder)
+                )
+                self.log(f"  Combined PDF will be: {os.path.basename(combined_pdf_path)}")
+                self.log("-" * 70)
+
             for index, file_path in enumerate(files, start=1):
                 file_name = os.path.basename(file_path)
                 self.set_status(f"Processing {index} of {len(files)}: {file_name}")
                 self.log(f"[{index}/{len(files)}] {file_name}")
                 self.log(f"  Source path: {file_path}")
 
-                try:
-                    backup_path = self.backup_file(file_path, backup_folder)
-                    self.log(f"  BACKUP SUCCESS: {backup_path}")
-                except Exception as exc:
-                    fail_count += 1
-                    self.log(f"  BACKUP FAILED: {self.format_exception(exc)}")
-                    self.log("")
-                    continue
+                if not do_nfc_pdf:
+                    try:
+                        backup_path = self.backup_file(file_path, backup_folder)
+                        self.log(f"  BACKUP SUCCESS: {backup_path}")
+                    except Exception as exc:
+                        fail_count += 1
+                        self.log(f"  BACKUP FAILED: {self.format_exception(exc)}")
+                        self.log("")
+                        continue
 
                 try:
                     temp_file_path = self.copy_to_temp_for_edit(file_path, temp_work_folder)
@@ -841,7 +1165,12 @@ class WordHeaderBatchTool(QMainWindow):
                     self.log("")
                     continue
 
-                ok, message = self.update_document(word_app, temp_file_path, master_doc, do_header, do_blank)
+                part_pdf_path = (
+                    os.path.join(temp_work_folder, f"part_{index:03d}.pdf") if do_nfc_pdf else None
+                )
+                ok, message = self.update_document(
+                    word_app, temp_file_path, master_doc, do_header, do_blank, part_pdf_path
+                )
                 if not ok:
                     fail_count += 1
                     self.log(f"  UPDATE FAILED: {message}")
@@ -849,6 +1178,13 @@ class WordHeaderBatchTool(QMainWindow):
                     continue
 
                 self.log(f"  UPDATE SUCCESS: {message}")
+
+                if do_nfc_pdf:
+                    # Nothing is copied back: the source .docx stays original.
+                    pdf_parts.append(part_pdf_path)
+                    success_count += 1
+                    self.log("")
+                    continue
 
                 try:
                     self.copy_back_from_temp(temp_file_path, file_path)
@@ -859,6 +1195,20 @@ class WordHeaderBatchTool(QMainWindow):
                     self.log(f"  COPY BACK FAILED: {self.format_exception(exc)}")
 
                 self.log("")
+
+            if do_nfc_pdf:
+                if pdf_parts:
+                    self.set_status("Combining PDFs...")
+                    self.log(f"Combining {len(pdf_parts)} PDF(s) into one file...")
+                    try:
+                        page_total = self.merge_pdfs(pdf_parts, combined_pdf_path)
+                        combined_ok = True
+                        self.log(f"COMBINED PDF SUCCESS: {combined_pdf_path} ({page_total} pages)")
+                    except Exception as exc:
+                        self.log(f"COMBINED PDF FAILED: {self.format_exception(exc)}")
+                        self.log("Hint: if a PDF with that name is open in a PDF viewer, close it and run again.")
+                else:
+                    self.log("No PDFs were exported, so no combined PDF was created.")
 
         except Exception as exc:
             fatal_message = self.format_exception(exc)
@@ -891,7 +1241,24 @@ class WordHeaderBatchTool(QMainWindow):
         self.log("-" * 70)
         self.log(f"Complete. Successes: {success_count}, Failures: {fail_count}")
 
-        if fail_count == 0:
+        if do_nfc_pdf:
+            if combined_ok:
+                location_text = f"Combined PDF saved here:\n{combined_pdf_path}"
+                if fail_count:
+                    location_text += f"\n\nWARNING: the PDF is missing {fail_count} spec(s). Do not issue it."
+            else:
+                location_text = "Combined PDF was NOT created. See the log."
+            if combined_ok and fail_count == 0:
+                try:
+                    subprocess.Popen(["explorer", "/select,", combined_pdf_path])
+                except Exception:
+                    pass
+            log_text = "Details are in the Results panel (no log file is kept for watermark runs)."
+        else:
+            location_text = f"Backups saved here:\n{backup_folder}"
+            log_text = f"Log file saved here:\n{self.log_file_path}"
+
+        if fail_count == 0 and (not do_nfc_pdf or combined_ok):
             self.set_status(f"Done. {success_count} file(s) updated successfully.")
             QMessageBox.information(
                 self,
@@ -899,8 +1266,8 @@ class WordHeaderBatchTool(QMainWindow):
                 f"Finished successfully.\n\n"
                 f"Updated files: {success_count}\n"
                 f"Failed files: {fail_count}\n\n"
-                f"Backups saved here:\n{backup_folder}\n\n"
-                f"Log file saved here:\n{self.log_file_path}"
+                f"{location_text}\n\n"
+                f"{log_text}"
             )
         else:
             self.set_status(f"Done with issues. Successes: {success_count}, Failures: {fail_count}")
@@ -911,8 +1278,8 @@ class WordHeaderBatchTool(QMainWindow):
                 f"Updated files: {success_count}\n"
                 f"Failed files: {fail_count}\n\n"
                 f"See the log for details.\n\n"
-                f"Backups saved here:\n{backup_folder}\n\n"
-                f"Log file saved here:\n{self.log_file_path}"
+                f"{location_text}\n\n"
+                f"{log_text}"
             )
 
 

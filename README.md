@@ -2,7 +2,7 @@
 
 > Batch-update headers across all your Word documents in one click.
 
-Headway is a Windows desktop tool that applies a user-defined header to every `.docx` file in a folder and optionally enforces even page counts for printing compliance — without touching anything else in the documents.
+Headway is a Windows desktop tool that copies the header from a master document into every `.docx` file in a folder, optionally enforces even page counts for printing compliance, and can export the whole set as one watermarked NOT FOR CONSTRUCTION PDF — without touching anything else in the documents.
 
 Built for engineering, construction, and documentation workflows where formatting must stay consistent across large document sets.
 
@@ -16,15 +16,22 @@ Built for engineering, construction, and documentation workflows where formattin
 
 ## Features
 
-**Batch header updates**
-- Apply a user-defined header to all `.docx` files in a selected folder
-- Updates the primary header across all sections
-- Preserves existing document structure and formatting
+**Batch header updates from a master document**
+- Pick a master `.docx` and its primary header is copied into every `.docx` in the folder
+- Tables, fonts, and formatting come across exactly as they appear in the master
+- Updates the primary header in every section
 
 **Optional blank page insertion**
 - Adds a blank page only if the total page count is odd
 - Ensures documents end on an even page for duplex printing standards
 - Inserts *"This page left blank intentionally"* — prevents duplicates on repeated runs
+
+**NOT FOR CONSTRUCTION PDF set** (new in v1.1)
+- Separate final step: run headers and blank pages first, then check the watermark option
+- Stamps a diagonal "NOT FOR CONSTRUCTION" watermark on every page
+- Exports every spec and combines them, in filename order, into one PDF in the target folder
+- Names the PDF from the first document, e.g. `Division 26 Electrical Specifications NFC.pdf`
+- Source `.docx` files are never modified, and no backups or extra folders are left behind
 
 **Safe processing**
 - Creates a full backup of every file before modification
@@ -49,7 +56,7 @@ Built for engineering, construction, and documentation workflows where formattin
 ```bash
 git clone https://github.com/MilestoneComment/Headway.git
 cd Headway
-pip install PySide6 pywin32
+pip install PySide6 pywin32 pypdf
 python Headway.py
 ```
 
@@ -72,11 +79,19 @@ pyinstaller --clean Headway.spec
 1. Launch **Headway**
 2. Select a folder containing `.docx` files
 3. Choose one or both options:
-   - **Update Header** — enter the header text to apply
+   - **Update Header from Master**: pick the master `.docx` whose header should be applied
    - **Add blank page if total pages is odd**
 4. Click **Run Batch Update**
 
 **Output:** Updated files overwrite originals. Backups are saved to `Backup_Before_Header_Update_<timestamp>/`. A full log is written to `log.txt`.
+
+**Issuing a NOT FOR CONSTRUCTION set**
+
+1. Finish headers and blank pages first (steps above)
+2. Check **Watermark "NOT FOR CONSTRUCTION" + export combined PDF** (the other options lock out)
+3. Click **Run Batch Update**
+
+**Output:** One PDF in the target folder, e.g. `Division 26 Electrical Specifications NFC.pdf`. The `.docx` files are not changed.
 
 ---
 
